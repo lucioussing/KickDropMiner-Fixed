@@ -43,7 +43,10 @@ python main.py
 
 
 
-Features
+
+
+
+## Features
 Auto-discovers drops — fetches all active drop campaigns from the Kick API
 
 Browser login — sign in via the built-in WebView2 window; supports Google, Apple, and email
@@ -60,7 +63,7 @@ Live status panel — shows the current stream, progress bar, and upcoming queue
 
 Persistent state — drop list and progress survive restarts
 
-Credits
+##Credits
 WebSocket mining logic based on kickautodrops by @PBA4EVSKY.
 
 Maintained & patched with Windows proxy support, stability fixes, and automated builds.
