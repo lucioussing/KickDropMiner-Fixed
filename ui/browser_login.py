@@ -7,6 +7,10 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from core import auth_manager
+from core.logger import get_logger
+
+_LOG = get_logger('KickDropMiner.login')
+
 
 def _helper_cmd() -> list[str]:
     """
@@ -15,11 +19,9 @@ def _helper_cmd() -> list[str]:
     the main executable.  During development it is run as a Python script.
     """
     if getattr(sys, 'frozen', False):
-        # PyInstaller build: helper exe is in the same folder as KickDropMiner.exe
-        exe = os.path.join(os.path.dirname(sys.executable), '_browser_login_helper.exe')
+        exe = os.path.join(os.path.dirname(os.path.abspath(sys.executable)), '_browser_login_helper.exe')
         return [exe]
-    # Development: run the script with the current Python interpreter
-    script = os.path.join(os.path.dirname(os.path.dirname(__file__)), '_browser_login_helper.py')
+    script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '_browser_login_helper.py')
     return [sys.executable, script]
 
 
@@ -27,31 +29,62 @@ class _BrowserProcess(QThread):
     """Runs the browser login helper in a subprocess and forwards the result."""
     done = pyqtSignal(dict, str)   # cookies, error_msg
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._proc: subprocess.Popen | None = None
+        self._cancelled = False
+
+    def cancel_process(self):
+        self._cancelled = True
+        proc = self._proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception as exc:
+                _LOG.warning('Failed to terminate login helper: %s', exc)
+
     def run(self):
         try:
-            proc = subprocess.run(
-                _helper_cmd(),
-                capture_output=True,
-                text=True,
-                timeout=300,   # user has 5 minutes
-            )
-            stdout = proc.stdout.strip()
-            if proc.returncode == 0 and stdout:
+            cmd = _helper_cmd()
+            _LOG.info('Launching browser login helper: %s', cmd)
+            kwargs = {
+                'stdout': subprocess.PIPE,
+                'stderr': subprocess.PIPE,
+                'text': True,
+            }
+            if sys.platform == 'win32':
+                kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+            self._proc = subprocess.Popen(cmd, **kwargs)
+            stdout_raw, stderr_raw = self._proc.communicate(timeout=300)
+            rc = self._proc.returncode
+            stdout = (stdout_raw or '').strip()
+            stderr = (stderr_raw or '').strip()
+
+            if self._cancelled:
+                return
+
+            _LOG.info('Login helper exited with code %s (stderr=%r)', rc, stderr[:300])
+
+            if rc == 0 and stdout:
                 cookies = json.loads(stdout)
                 if cookies.get('session_token'):
                     self.done.emit(cookies, '')
                     return
                 self.done.emit({}, 'Login completed but no session token was returned')
-            elif proc.returncode == 2:
+            elif rc == 2:
                 self.done.emit({}, 'pywebview is not installed — run: pip install pywebview')
             else:
-                err = (proc.stderr or '').strip()
-                self.done.emit({}, err or 'Login window closed without signing in')
+                self.done.emit({}, stderr or 'Login window closed without signing in')
 
         except subprocess.TimeoutExpired:
+            self.cancel_process()
             self.done.emit({}, 'Login timed out (5 min)')
         except Exception as exc:
+            _LOG.exception('Login helper error: %s', exc)
             self.done.emit({}, str(exc))
+        finally:
+            self._proc = None
 
 
 class BrowserLoginDialog(QDialog):
@@ -131,10 +164,12 @@ class BrowserLoginDialog(QDialog):
 
     def _cancel(self):
         if self._worker and self._worker.isRunning():
-            self._worker.terminate()
-            self._worker.wait(1000)
+            self._worker.cancel_process()
+            self._worker.wait(3000)
         self.reject()
 
     def closeEvent(self, event):
-        self._cancel()
+        if self._worker and self._worker.isRunning():
+            self._worker.cancel_process()
+            self._worker.wait(3000)
         event.accept()
