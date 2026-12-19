@@ -1,8 +1,10 @@
 import asyncio
-import random
 from typing import Callable
 from core import kick_api, auth_manager
 from core.drop_manager import DropManager, Drop
+from core.logger import get_logger
+
+_LOG = get_logger('KickDropMiner.miner')
 
 
 class Miner:
@@ -50,25 +52,34 @@ class Miner:
         self._status('Running')
         try:
             while not self._stop.is_set():
-                await self._claim_ready_drops()
+                try:
+                    await self._claim_ready_drops()
 
-                drop = self.dm.get_next_pending()
-                if drop is None:
-                    self._log('[*] No pending drops — waiting 60 s')
-                    self._status('Idle')
-                    await self._sleep(60)
-                    continue
+                    drop = self.dm.get_next_pending()
+                    if drop is None:
+                        self._log('[*] No pending drops — waiting 60 s')
+                        self._status('Idle')
+                        await self._sleep(60)
+                        continue
 
-                self.current_drop = drop
-                if drop.drop_type == 1:
-                    await self._mine_type1(drop)
-                else:
-                    await self._mine_type2(drop)
+                    self.current_drop = drop
+                    if drop.drop_type == 1:
+                        await self._mine_type1(drop)
+                    else:
+                        await self._mine_type2(drop)
 
-                self.current_drop = None
-                self.current_username = None
-                await self._sync_progress()
-                await self._claim_ready_drops()
+                    self.current_drop = None
+                    self.current_username = None
+                    await self._sync_progress()
+                    await self._claim_ready_drops()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    _LOG.exception('Unhandled error inside Miner loop: %s', exc)
+                    self._log(f'[!] Temporary miner error (retrying in 30 s): {exc}')
+                    self.current_drop = None
+                    self.current_username = None
+                    await self._sleep(30)
 
         except asyncio.CancelledError:
             pass
@@ -83,7 +94,7 @@ class Miner:
     async def _mine_type1(self, drop: Drop):
         while not self._stop.is_set() and drop.remaining_minutes > 0:
             found = False
-            for username in drop.usernames:
+            for username in list(drop.usernames):
                 if self._stop.is_set():
                     return
                 info = await kick_api.get_stream_info(username)
@@ -103,7 +114,7 @@ class Miner:
             stream = await asyncio.to_thread(
                 kick_api.get_random_stream_from_category, drop.category_id
             )
-            if not stream['username']:
+            if not stream or not stream.get('username'):
                 self._log(f'[!] No streams for category {drop.category_id} — waiting 5 min')
                 self._status(f'Waiting: no streams in category {drop.category_id}')
                 await self._sleep(300)
@@ -128,6 +139,7 @@ class Miner:
         channel_id = await asyncio.to_thread(kick_api.get_channel_id, username)
         if not channel_id:
             self._log(f'[!] Could not resolve channel ID for {username}')
+            await self._sleep(10)
             return
 
         self.current_username = username
@@ -137,12 +149,15 @@ class Miner:
         self._log(f'[>] Watching {username} — {drop.remaining_minutes:.0f} min remaining')
 
         def on_progress(seconds: int):
-            self.dm.update_progress(drop.id, seconds)
-            self._status(
-                f'Watching {username} | {drop.reward_name} | {drop.remaining_minutes:.0f} min left'
-            )
+            try:
+                self.dm.update_progress(drop.id, seconds)
+                self._status(
+                    f'Watching {username} | {drop.reward_name} | {drop.remaining_minutes:.0f} min left'
+                )
+            except Exception as exc:
+                _LOG.exception('on_progress error: %s', exc)
 
-        timeout = drop.remaining_minutes * 60 + 120
+        timeout = max(60.0, drop.remaining_minutes * 60 + 120)
         try:
             await asyncio.wait_for(
                 kick_api.connection_channel(
@@ -181,6 +196,7 @@ class Miner:
                 else:
                     self._log(f'[!] Claim failed for {drop.reward_name}: {result}')
             except Exception as exc:
+                _LOG.exception('Claim error for %s: %s', drop.reward_name, exc)
                 self._log(f'[!] Claim error for {drop.reward_name}: {exc}')
             await asyncio.sleep(2)
 
@@ -194,4 +210,5 @@ class Miner:
                 self.dm.sync_progress(progress)
                 self._log('[*] Progress synced from API')
         except Exception as exc:
+            _LOG.exception('Progress sync failed: %s', exc)
             self._log(f'[!] Progress sync failed: {exc}')
