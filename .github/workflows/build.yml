@@ -1,0 +1,56 @@
+name: Build KickDropMiner (Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build main app (KickDropMiner.exe --onedir)
+        run: |
+          pyinstaller --noconfirm --clean --onedir --windowed `
+            --name KickDropMiner `
+            --collect-all curl_cffi `
+            --hidden-import core `
+            --hidden-import ui `
+            main.py
+
+      - name: Build login helper (_browser_login_helper.exe --onefile)
+        run: |
+          pyinstaller --noconfirm --clean --onefile --windowed `
+            --name _browser_login_helper `
+            --collect-all webview `
+            --collect-all pythonnet `
+            --collect-all clr_loader `
+            _browser_login_helper.py
+
+      - name: Assemble release folder
+        shell: pwsh
+        run: |
+          Copy-Item -Path "dist\_browser_login_helper.exe" -Destination "dist\KickDropMiner\_browser_login_helper.exe" -Force
+          Compress-Archive -Path "dist\KickDropMiner\*" -DestinationPath "KickDropMiner-Windows.zip" -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: KickDropMiner-Windows
+          path: KickDropMiner-Windows.zip
+          retention-days: 30
