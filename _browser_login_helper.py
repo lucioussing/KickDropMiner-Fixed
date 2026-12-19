@@ -1,39 +1,66 @@
 """
 Standalone script spawned as a subprocess by the main app.
 Opens kick.com/login in a native WebView2 window.
-
-Detection strategy
-------------------
-Rather than looking for a specific cookie name, we watch the URL.
-When the browser lands on a kick.com page that is NOT a login/OAuth/SSO
-page, we assume the user is now authenticated and harvest everything:
-  1. All cookies via pywebview's get_cookies()
-  2. Non-HttpOnly cookies via document.cookie (JS)
-  3. All localStorage keys
-Then we pick the best auth token candidate and print the full cookie
-dict as JSON to stdout so the parent process can save it.
-
-Exit codes
-----------
-  0 – success, JSON printed to stdout
-  1 – window closed without a successful login
-  2 – pywebview not installed
 """
+import faulthandler
 import json
+import logging
+import os
+import re
 import sys
 import threading
 import time
-import re
+import traceback
+
+if getattr(sys, 'frozen', False):
+    _APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    _APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+_LOG_FILE = os.path.join(_APP_DIR, 'crash.log')
+_LOG = logging.getLogger('LoginHelper')
+_LOG.setLevel(logging.DEBUG)
+try:
+    class _FlushHandler(logging.FileHandler):
+        def emit(self, record):
+            super().emit(record)
+            self.flush()
+
+    _fh = _FlushHandler(_LOG_FILE, mode='a', encoding='utf-8')
+    _fh.setFormatter(logging.Formatter(
+        '%(asctime)s [%(levelname)s] [%(threadName)s] LoginHelper: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    ))
+    _LOG.addHandler(_fh)
+    _fault_fh = open(_LOG_FILE, 'a', encoding='utf-8', buffering=1)
+    faulthandler.enable(file=_fault_fh, all_threads=True)
+except Exception:
+    pass
+
+
+def _sys_hook(exc_type, exc_value, exc_tb):
+    _LOG.critical('Uncaught exception:\n%s', ''.join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+
+
+def _thread_hook(args):
+    _LOG.critical(
+        'Uncaught thread exception:\n%s',
+        ''.join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)),
+    )
+
+
+sys.excepthook = _sys_hook
+threading.excepthook = _thread_hook
 
 try:
     import webview
 except ImportError:
+    _LOG.error('pywebview is not installed')
     print('ERROR: pywebview is not installed', file=sys.stderr)
     sys.exit(2)
 
 # ── URL patterns ──────────────────────────────────────────────────────────────
 
-# If the current URL matches any of these we are still mid-auth — keep waiting
 _STILL_AUTHING = re.compile(
     r'accounts\.google\.|appleid\.apple\.|idmsa\.apple\.|'
     r'kick\.com/login|kick\.com/register|kick\.com/auth|'
@@ -41,10 +68,8 @@ _STILL_AUTHING = re.compile(
     re.IGNORECASE,
 )
 
-# Once we land on kick.com and none of the above match, we're in
 _KICK_DOMAIN = re.compile(r'https?://(www\.)?kick\.com', re.IGNORECASE)
 
-# Token names to promote to 'session_token' key, in priority order
 _TOKEN_KEYS = (
     'session_token',
     'kick_session',
@@ -56,7 +81,7 @@ _TOKEN_KEYS = (
 
 # ── globals ───────────────────────────────────────────────────────────────────
 
-_done   = threading.Event()
+_done = threading.Event()
 _result: dict = {}
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -75,7 +100,6 @@ def _harvest(window) -> dict:
     """Collect every auth artifact we can find from the webview."""
     bag: dict[str, str] = {}
 
-    # 1. pywebview get_cookies() — works with HttpOnly on WebView2
     try:
         for c in (window.get_cookies() or []):
             if isinstance(c, dict):
@@ -84,10 +108,9 @@ def _harvest(window) -> dict:
                 name, val = getattr(c, 'name', ''), getattr(c, 'value', '')
             if name and val:
                 bag[name] = val
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning('get_cookies error: %s', exc)
 
-    # 2. document.cookie (non-HttpOnly only, but a useful fallback)
     try:
         raw = window.evaluate_js('document.cookie') or ''
         for part in raw.split(';'):
@@ -95,10 +118,9 @@ def _harvest(window) -> dict:
             if '=' in part:
                 k, v = part.split('=', 1)
                 bag.setdefault(k.strip(), v.strip())
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning('document.cookie error: %s', exc)
 
-    # 3. localStorage — Kick may store the token here after OAuth
     try:
         js = (
             '(function(){'
@@ -116,10 +138,9 @@ def _harvest(window) -> dict:
             for k, v in ls.items():
                 if v and isinstance(v, str) and len(v) > 10:
                     bag[f'__ls_{k}'] = v
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning('localStorage error: %s', exc)
 
-    # 4. sessionStorage — same idea
     try:
         js = (
             '(function(){'
@@ -137,24 +158,21 @@ def _harvest(window) -> dict:
             for k, v in ss.items():
                 if v and isinstance(v, str) and len(v) > 10:
                     bag[f'__ss_{k}'] = v
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning('sessionStorage error: %s', exc)
 
     return bag
 
 
 def _promote_token(bag: dict) -> dict | None:
-    """Return the bag with 'session_token' set to the best candidate, or None."""
     if not bag:
         return None
 
-    # Direct name match
     for key in _TOKEN_KEYS:
         if bag.get(key) and len(bag[key]) > 20:
             bag['session_token'] = bag[key]
             return bag
 
-    # localStorage / sessionStorage versions of the same keys
     for prefix in ('__ls_', '__ss_'):
         for key in _TOKEN_KEYS:
             full = f'{prefix}{key}'
@@ -162,13 +180,11 @@ def _promote_token(bag: dict) -> dict | None:
                 bag['session_token'] = bag[full]
                 return bag
 
-    # Any JWT-shaped value (starts with eyJ)
     for val in bag.values():
         if isinstance(val, str) and val.startswith('eyJ') and len(val) > 50:
             bag['session_token'] = val
             return bag
 
-    # Any suspiciously long value that isn't XSRF
     for key, val in bag.items():
         if (
             isinstance(val, str)
@@ -186,7 +202,6 @@ def _promote_token(bag: dict) -> dict | None:
 
 def _poll(window: webview.Window):
     last_url = ''
-    # Give the page a moment to finish any initial redirect
     time.sleep(1.5)
 
     while not _done.is_set():
@@ -197,11 +212,11 @@ def _poll(window: webview.Window):
             if url == last_url:
                 continue
             last_url = url
+            _LOG.info('Navigated to: %s', url)
 
             if not _is_logged_in_url(url):
                 continue
 
-            # Give cookies a moment to settle after the redirect
             time.sleep(1.5)
 
             bag = _harvest(window)
@@ -211,14 +226,16 @@ def _poll(window: webview.Window):
                 global _result
                 _result = result
                 _done.set()
+                _LOG.info('Auth token harvested (%d keys)', len(result))
                 window.destroy()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning('Poll error: %s', exc)
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
 
 def main():
+    _LOG.info('Starting WebView2 login window')
     window = webview.create_window(
         'Sign in to Kick.com',
         'https://kick.com/login',
@@ -233,7 +250,8 @@ def main():
 
     try:
         webview.start(on_start, gui='edgechromium')
-    except Exception:
+    except Exception as exc:
+        _LOG.warning('edgechromium start failed (%s), falling back to default gui', exc)
         webview.start(on_start)
 
     if _done.is_set() and _result:
@@ -241,6 +259,7 @@ def main():
         sys.stdout.flush()
         sys.exit(0)
     else:
+        _LOG.info('Login window closed without token')
         sys.exit(1)
 
 
