@@ -1,13 +1,17 @@
-import time
 import asyncio
+import os
 import random
-from curl_cffi import requests, AsyncSession
+import time
+import urllib.request
+from curl_cffi import requests, AsyncSession, CurlHttpVersion
 from core.logger import get_logger
 
 _LOG = get_logger('KickDropMiner.api')
 
 # Let curl_cffi's impersonate='chrome' provide matching User-Agent and Sec-Ch-Ua
 _IMPERSONATE = 'chrome'
+_HTTP_V1_1 = getattr(CurlHttpVersion, 'V1_1', getattr(CurlHttpVersion, 'v1_1', None))
+_LAST_LOGGED_PROXY = object()
 
 DEFAULT_HEADERS = {
     'Accept': 'application/json, text/plain, */*',
@@ -38,8 +42,69 @@ _WS_HEADERS = {
 }
 
 
+def _resolve_proxy_url() -> str | None:
+    """Resolve proxy from env vars first, then Windows/OS system proxy settings."""
+    for key in ('HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy', 'HTTP_PROXY', 'http_proxy'):
+        val = (os.environ.get(key) or '').strip()
+        if val:
+            return val if '://' in val else f'http://{val}'
+
+    try:
+        sys_proxies = urllib.request.getproxies() or {}
+        # Prefer 'http' first: on Windows, getproxies() labels local HTTP proxies as
+        # 'https://127.0.0.1:port' under 'https', which makes libcurl attempt TLS to the proxy.
+        raw = (
+            sys_proxies.get('http')
+            or sys_proxies.get('https')
+            or sys_proxies.get('all')
+            or sys_proxies.get('socks')
+        )
+        if raw:
+            raw = raw.strip()
+            if '://' not in raw:
+                raw = f'http://{raw}'
+            low = raw.lower()
+            if low.startswith('https://127.0.0.1') or low.startswith('https://localhost'):
+                raw = 'http://' + raw[len('https://'):]
+            return raw
+    except Exception as exc:
+        _LOG.warning('Failed to inspect system proxy: %s', exc)
+
+    return None
+
+
+def _get_proxies() -> dict | None:
+    global _LAST_LOGGED_PROXY
+    url = _resolve_proxy_url()
+    if url != _LAST_LOGGED_PROXY:
+        _LAST_LOGGED_PROXY = url
+        if url:
+            _LOG.info('Using proxy for Kick API: %s', url)
+        else:
+            _LOG.info('No system/env proxy detected; using direct connection')
+    if not url:
+        return None
+    return {'http': url, 'https': url, 'all': url}
+
+
+def _new_session() -> requests.Session:
+    kwargs = {'impersonate': _IMPERSONATE}
+    proxies = _get_proxies()
+    if proxies:
+        kwargs['proxies'] = proxies
+    return requests.Session(**kwargs)
+
+
+def _new_async_session() -> AsyncSession:
+    kwargs = {'impersonate': _IMPERSONATE}
+    proxies = _get_proxies()
+    if proxies:
+        kwargs['proxies'] = proxies
+    return AsyncSession(**kwargs)
+
+
 def _authed_session(session_token: str) -> requests.Session:
-    s = requests.Session(impersonate=_IMPERSONATE)
+    s = _new_session()
     s.headers.update({**_AUTH_HEADERS, 'Authorization': f'Bearer {session_token}'})
     return s
 
@@ -52,11 +117,44 @@ def _preview(text: str, limit: int = 180) -> str:
 
 def get_all_campaigns() -> dict:
     url = 'https://web.kick.com/api/v1/drops/campaigns'
-    response = requests.get(url, headers=DEFAULT_HEADERS, impersonate=_IMPERSONATE, timeout=15)
-    if response.status_code != 200:
-        _LOG.warning('get_all_campaigns HTTP %s: %s', response.status_code, _preview(response.text))
-        raise RuntimeError(f'Kick campaigns API returned HTTP {response.status_code}')
-    return response.json()
+    last_exc = None
+
+    for attempt in range(3):
+        use_h1 = attempt > 0 and _HTTP_V1_1 is not None
+        s = _new_session()
+        t0 = time.time()
+        try:
+            req_kwargs = {'headers': DEFAULT_HEADERS, 'timeout': 45}
+            if use_h1:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            response = s.get(url, **req_kwargs)
+            elapsed = time.time() - t0
+            if response.status_code != 200:
+                _LOG.warning(
+                    'get_all_campaigns attempt %d (h1=%s) HTTP %s in %.2fs: %s',
+                    attempt + 1, use_h1, response.status_code, elapsed, _preview(response.text),
+                )
+                last_exc = RuntimeError(f'Kick campaigns API returned HTTP {response.status_code}')
+            else:
+                _LOG.info(
+                    'get_all_campaigns succeeded on attempt %d (h1=%s, %d bytes, %.2fs)',
+                    attempt + 1, use_h1, len(response.content), elapsed,
+                )
+                return response.json()
+        except Exception as exc:
+            elapsed = time.time() - t0
+            _LOG.warning(
+                'get_all_campaigns attempt %d (h1=%s) failed in %.2fs: %s',
+                attempt + 1, use_h1, elapsed, exc,
+            )
+            last_exc = exc
+        finally:
+            s.close()
+
+        if attempt < 2:
+            time.sleep(2)
+
+    raise last_exc or RuntimeError('Failed to fetch Kick campaigns')
 
 
 def get_random_stream_from_category(category_id: int, limit: int = 10) -> dict:
@@ -65,36 +163,50 @@ def get_random_stream_from_category(category_id: int, limit: int = 10) -> dict:
         f'?limit={limit}&sort=viewer_count_desc&category_id={category_id}'
     )
     result = {'username': None, 'channel_id': None}
-    try:
-        response = requests.get(url, headers=DEFAULT_HEADERS, impersonate=_IMPERSONATE, timeout=15)
-        if response.status_code != 200:
-            _LOG.warning(
-                'get_random_stream_from_category(%s) HTTP %s: %s',
-                category_id, response.status_code, _preview(response.text),
-            )
+    for attempt in range(2):
+        s = _new_session()
+        try:
+            req_kwargs = {'headers': DEFAULT_HEADERS, 'timeout': 30}
+            if attempt > 0 and _HTTP_V1_1 is not None:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            response = s.get(url, **req_kwargs)
+            if response.status_code != 200:
+                _LOG.warning(
+                    'get_random_stream_from_category(%s) HTTP %s: %s',
+                    category_id, response.status_code, _preview(response.text),
+                )
+                continue
+            data = response.json()
+            if isinstance(data, dict) and isinstance(data.get('data'), dict):
+                streams = data['data'].get('livestreams') or []
+                if isinstance(streams, list) and streams:
+                    max_idx = min(4, len(streams) - 1)
+                    idx = random.randint(1, max_idx) if max_idx >= 1 else 0
+                    item = streams[idx] if isinstance(streams[idx], dict) else {}
+                    channel = item.get('channel') or {}
+                    if isinstance(channel, dict):
+                        result['username'] = channel.get('username')
+                        result['channel_id'] = channel.get('id')
             return result
-        data = response.json()
-        if isinstance(data, dict) and isinstance(data.get('data'), dict):
-            streams = data['data'].get('livestreams') or []
-            if isinstance(streams, list) and streams:
-                max_idx = min(4, len(streams) - 1)
-                idx = random.randint(1, max_idx) if max_idx >= 1 else 0
-                item = streams[idx] if isinstance(streams[idx], dict) else {}
-                channel = item.get('channel') or {}
-                if isinstance(channel, dict):
-                    result['username'] = channel.get('username')
-                    result['channel_id'] = channel.get('id')
-    except Exception as exc:
-        _LOG.error('get_random_stream_from_category(%s) error: %s', category_id, exc)
+        except Exception as exc:
+            _LOG.error(
+                'get_random_stream_from_category(%s) attempt %d error: %s',
+                category_id, attempt + 1, exc,
+            )
+        finally:
+            s.close()
     return result
 
 
 def get_channel_id(channel_name: str) -> int | None:
     for attempt in range(3):
-        s = requests.Session(impersonate=_IMPERSONATE)
+        s = _new_session()
         try:
             s.headers.update(DEFAULT_HEADERS)
-            r = s.get(f'https://kick.com/api/v2/channels/{channel_name}', timeout=15)
+            req_kwargs = {'timeout': 25}
+            if attempt > 0 and _HTTP_V1_1 is not None:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            r = s.get(f'https://kick.com/api/v2/channels/{channel_name}', **req_kwargs)
             if r.status_code == 200:
                 payload = r.json()
                 if isinstance(payload, dict):
@@ -118,7 +230,10 @@ def get_drops_progress(session_token: str) -> dict | None:
     for attempt in range(3):
         s = _authed_session(session_token)
         try:
-            r = s.get('https://web.kick.com/api/v1/drops/progress', timeout=15)
+            req_kwargs = {'timeout': 30}
+            if attempt > 0 and _HTTP_V1_1 is not None:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            r = s.get('https://web.kick.com/api/v1/drops/progress', **req_kwargs)
             if r.status_code == 200:
                 return r.json()
             _LOG.warning(
@@ -145,7 +260,10 @@ def claim_drop_reward(reward_id, campaign_id, session_token: str) -> dict | None
             'x-app-platform': 'web',
         })
         try:
-            r = s.post('https://web.kick.com/api/v1/drops/claim', json=payload, timeout=15)
+            req_kwargs = {'json': payload, 'timeout': 30}
+            if attempt > 0 and _HTTP_V1_1 is not None:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            r = s.post('https://web.kick.com/api/v1/drops/claim', **req_kwargs)
             if r.status_code == 200:
                 return r.json()
             _LOG.warning(
@@ -168,7 +286,10 @@ def get_ws_token(session_token: str) -> str | None:
     for attempt in range(5):
         s = _authed_session(session_token)
         try:
-            r = s.get('https://websockets.kick.com/viewer/v1/token', timeout=15)
+            req_kwargs = {'timeout': 25}
+            if attempt > 0 and _HTTP_V1_1 is not None:
+                req_kwargs['http_version'] = _HTTP_V1_1
+            r = s.get('https://websockets.kick.com/viewer/v1/token', **req_kwargs)
             if r.status_code == 200:
                 payload = r.json()
                 token = payload.get('data', {}).get('token') if isinstance(payload, dict) else None
@@ -195,9 +316,9 @@ async def get_stream_info(username: str) -> dict:
     url = f'https://kick.com/api/v2/channels/{username}/videos'
     result = {'is_live': False, 'game_id': None, 'game_name': None, 'live_stream_id': None}
 
-    async with AsyncSession(impersonate=_IMPERSONATE) as session:
+    async with _new_async_session() as session:
         try:
-            response = await session.get(url, headers=DEFAULT_HEADERS, timeout=15)
+            response = await session.get(url, headers=DEFAULT_HEADERS, timeout=25)
             if response.status_code != 200:
                 _LOG.warning(
                     'get_stream_info(%s) HTTP %s: %s',
@@ -251,11 +372,11 @@ async def connection_channel(
                 log(f'[{username}] Offline')
                 return True
 
-            async with AsyncSession(impersonate=_IMPERSONATE) as session:
+            async with _new_async_session() as session:
                 ws = await session.ws_connect(
                     f'wss://websockets.kick.com/viewer/v1/connect?token={token}',
                     headers=_WS_HEADERS,
-                    timeout=15,
+                    timeout=25,
                 )
                 try:
                     log(f'[{username}] Connected')
@@ -276,7 +397,6 @@ async def connection_channel(
                                     'data': {'message': {'channelId': channel_id}},
                                 })
 
-                            # Use native ws.recv(timeout=1.0) instead of cancelling via asyncio.wait_for
                             try:
                                 await ws.recv(timeout=1.0)
                             except (asyncio.TimeoutError, TimeoutError):
@@ -311,7 +431,6 @@ async def connection_channel(
                                         on_progress(elapsed)
                                     return True
 
-                            # Interruptible sleep so stop_event reacts promptly
                             sleep_total = 11 + random.randint(2, 7)
                             end_sleep = time.time() + sleep_total
                             while time.time() < end_sleep:
