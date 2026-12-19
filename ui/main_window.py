@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QTableWidget, QTableWidgetItem, QHeaderView,
@@ -12,7 +13,10 @@ from PyQt6.QtGui import QColor, QAction
 from core.drop_manager import DropManager, Drop
 from core.miner import Miner
 from core import kick_api, auth_manager
+from core.logger import get_logger
 from ui.browser_login import BrowserLoginDialog
+
+_LOG = get_logger('KickDropMiner.ui')
 
 # ── dark theme stylesheet ────────────────────────────────────────────────────
 DARK_STYLE = """
@@ -188,8 +192,6 @@ class MinerThread(QThread):
         self._stop_event: asyncio.Event | None = None
         self._miner: Miner | None = None
 
-    # --- public -----------------------------------------------------------------
-
     @property
     def current_drop(self) -> Drop | None:
         return self._miner.current_drop if self._miner else None
@@ -202,10 +204,12 @@ class MinerThread(QThread):
         if self._loop and self._stop_event and not self._loop.is_closed():
             self._loop.call_soon_threadsafe(self._stop_event.set)
 
-    # --- QThread ----------------------------------------------------------------
-
     def run(self):
-        self._loop = asyncio.new_event_loop()
+        # SelectorEventLoop avoids curl_cffi Proactor issues on Windows
+        if sys.platform == 'win32':
+            self._loop = asyncio.SelectorEventLoop()
+        else:
+            self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
         self._stop_event = asyncio.Event()
         self._miner = Miner(
@@ -217,8 +221,19 @@ class MinerThread(QThread):
         try:
             self._loop.run_until_complete(self._miner.run())
         except Exception as exc:
+            _LOG.exception('MinerThread crashed: %s', exc)
             self.log_sig.emit(f'[!] Miner crashed: {exc}')
         finally:
+            try:
+                pending = asyncio.all_tasks(self._loop)
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    self._loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            except Exception:
+                pass
             self._loop.close()
 
 
@@ -241,8 +256,9 @@ class RefreshThread(QThread):
                 if progress:
                     self.dm.sync_progress(progress)
 
-            self.done.emit(len(self.dm.drops), '')
+            self.done.emit(len(self.dm.snapshot()), '')
         except Exception as exc:
+            _LOG.exception('RefreshThread failed: %s', exc)
             self.done.emit(0, str(exc))
 
 
@@ -317,14 +333,12 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(self._build_toolbar())
 
-        # Main splitter: drops table | status panel
         h_split = QSplitter(Qt.Orientation.Horizontal)
         h_split.addWidget(self._build_drops_panel())
         h_split.addWidget(self._build_status_panel())
         h_split.setSizes([680, 380])
         h_split.setHandleWidth(3)
 
-        # Vertical splitter: top content | log
         v_split = QSplitter(Qt.Orientation.Vertical)
         v_split.addWidget(h_split)
         v_split.addWidget(self._build_log_panel())
@@ -365,7 +379,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self.lbl_status)
         row.addStretch()
 
-        # Auth indicator
         self.lbl_auth = QLabel()
         self._update_auth_label()
         row.addWidget(self.lbl_auth)
@@ -378,7 +391,6 @@ class MainWindow(QMainWindow):
         vbox.setContentsMargins(6, 6, 2, 0)
         vbox.setSpacing(4)
 
-        # Mini toolbar above table
         mini = QHBoxLayout()
         mini.setSpacing(4)
         lbl = QLabel('Available Drops')
@@ -402,7 +414,6 @@ class MainWindow(QMainWindow):
         mini.addWidget(self.btn_toggle)
         vbox.addLayout(mini)
 
-        # Table
         self.table = QTableWidget()
         self.table.setColumnCount(len(COLUMNS))
         self.table.setHorizontalHeaderLabels(COLUMNS)
@@ -544,7 +555,7 @@ class MainWindow(QMainWindow):
             self._log('[*] Stop requested…')
 
     def _on_miner_status(self, msg: str):
-        self.lbl_status.setText(msg)
+        self.lbl_status.setText(str(msg or ''))
         self._refresh_status_panel()
 
     def _on_miner_finished(self):
@@ -584,85 +595,79 @@ class MainWindow(QMainWindow):
     # ── table management ──────────────────────────────────────────────────────
 
     def _rebuild_table(self):
-        self.table.setRowCount(0)
-        for i, drop in enumerate(self.dm.drops):
-            self.table.insertRow(i)
-            self.table.setRowHeight(i, 26)
+        try:
+            drops = self.dm.snapshot()
+            self.table.setRowCount(0)
+            for i, drop in enumerate(drops):
+                self.table.insertRow(i)
+                self.table.setRowHeight(i, 26)
 
-            active = (
-                self._miner_thread is not None
-                and self._miner_thread.current_drop is not None
-                and self._miner_thread.current_drop.id == drop.id
-            )
+                active = (
+                    self._miner_thread is not None
+                    and self._miner_thread.current_drop is not None
+                    and self._miner_thread.current_drop.id == drop.id
+                )
 
-            # # (priority)
-            pri_item = QTableWidgetItem(str(i + 1))
-            pri_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if active:
-                pri_item.setForeground(QColor('#53fc18'))
-                pri_item.setText(f'► {i+1}')
-            self.table.setItem(i, COL_PRI, pri_item)
+                pri_item = QTableWidgetItem(str(i + 1))
+                pri_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if active:
+                    pri_item.setForeground(QColor('#53fc18'))
+                    pri_item.setText(f'► {i+1}')
+                self.table.setItem(i, COL_PRI, pri_item)
 
-            # Campaign
-            self.table.setItem(i, COL_CAMPAIGN, QTableWidgetItem(drop.campaign_name))
+                self.table.setItem(i, COL_CAMPAIGN, QTableWidgetItem(str(drop.campaign_name or '')))
+                self.table.setItem(i, COL_REWARD, QTableWidgetItem(str(drop.reward_name or '')))
 
-            # Reward
-            self.table.setItem(i, COL_REWARD, QTableWidgetItem(drop.reward_name))
+                type_item = QTableWidgetItem('Specific' if drop.drop_type == 1 else 'General')
+                type_item.setForeground(
+                    QColor('#a0c4e8') if drop.drop_type == 1 else QColor('#888')
+                )
+                self.table.setItem(i, COL_TYPE, type_item)
 
-            # Type
-            type_item = QTableWidgetItem('Specific' if drop.drop_type == 1 else 'General')
-            type_item.setForeground(
-                QColor('#a0c4e8') if drop.drop_type == 1 else QColor('#888')
-            )
-            self.table.setItem(i, COL_TYPE, type_item)
+                req_item = QTableWidgetItem(f'{drop.required_minutes:.0f} m')
+                req_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(i, COL_REQUIRED, req_item)
 
-            # Required
-            req_item = QTableWidgetItem(f'{drop.required_minutes:.0f} m')
-            req_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(i, COL_REQUIRED, req_item)
+                w_item = QTableWidgetItem(f'{drop.watched_minutes:.1f} m')
+                w_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(i, COL_WATCHED, w_item)
 
-            # Watched
-            w_item = QTableWidgetItem(f'{drop.watched_minutes:.1f} m')
-            w_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.table.setItem(i, COL_WATCHED, w_item)
+                bar = QProgressBar()
+                bar.setRange(0, 100)
+                bar.setValue(int(drop.progress_pct))
+                bar.setTextVisible(True)
+                bar.setFormat(f'{drop.progress_pct:.0f}%')
+                bar.setFixedHeight(16)
+                if drop.claimed:
+                    bar.setStyleSheet('QProgressBar::chunk { background-color: #27ae60; }')
+                elif active:
+                    bar.setStyleSheet('QProgressBar::chunk { background-color: #53fc18; }')
+                self.table.setCellWidget(i, COL_PROGRESS, bar)
 
-            # Progress bar
-            bar = QProgressBar()
-            bar.setRange(0, 100)
-            bar.setValue(int(drop.progress_pct))
-            bar.setTextVisible(True)
-            bar.setFormat(f'{drop.progress_pct:.0f}%')
-            bar.setFixedHeight(16)
-            if drop.claimed:
-                bar.setStyleSheet('QProgressBar::chunk { background-color: #27ae60; }')
-            elif active:
-                bar.setStyleSheet('QProgressBar::chunk { background-color: #53fc18; }')
-            self.table.setCellWidget(i, COL_PROGRESS, bar)
+                status_colors = {'Claimed': '#27ae60', 'Ready': '#f39c12', 'Pending': '#888'}
+                s_item = QTableWidgetItem(drop.status)
+                s_item.setForeground(QColor(status_colors.get(drop.status, '#888')))
+                s_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(i, COL_STATUS, s_item)
 
-            # Status
-            status_colors = {'Claimed': '#27ae60', 'Ready': '#f39c12', 'Pending': '#888'}
-            s_item = QTableWidgetItem(drop.status)
-            s_item.setForeground(QColor(status_colors.get(drop.status, '#888')))
-            s_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(i, COL_STATUS, s_item)
+                en_item = QTableWidgetItem('✓' if drop.enabled else '✗')
+                en_item.setForeground(QColor('#27ae60') if drop.enabled else QColor('#555'))
+                en_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(i, COL_ENABLED, en_item)
 
-            # Enabled
-            en_item = QTableWidgetItem('✓' if drop.enabled else '✗')
-            en_item.setForeground(QColor('#27ae60') if drop.enabled else QColor('#555'))
-            en_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(i, COL_ENABLED, en_item)
-
-            # Dim entire row if disabled or claimed
-            if not drop.enabled or drop.claimed:
-                for col in range(len(COLUMNS)):
-                    item = self.table.item(i, col)
-                    if item:
-                        item.setForeground(QColor('#444' if not drop.enabled else '#2d6a4f'))
+                if not drop.enabled or drop.claimed:
+                    for col in range(len(COLUMNS)):
+                        item = self.table.item(i, col)
+                        if item:
+                            item.setForeground(QColor('#444' if not drop.enabled else '#2d6a4f'))
+        except Exception as exc:
+            _LOG.exception('_rebuild_table error: %s', exc)
 
     def _selected_drop(self) -> Drop | None:
+        drops = self.dm.snapshot()
         row = self.table.currentRow()
-        if 0 <= row < len(self.dm.drops):
-            return self.dm.drops[row]
+        if 0 <= row < len(drops):
+            return drops[row]
         return None
 
     def _restore_cursor(self, drop_id: int):
@@ -695,8 +700,11 @@ class MainWindow(QMainWindow):
         drop = self._selected_drop()
         if not drop:
             return
+        drops = self.dm.snapshot()
         current = self.dm._index_of(drop.id) + 1
-        total = len(self.dm.drops)
+        total = len(drops)
+        if total < 1:
+            return
         val, ok = QInputDialog.getInt(
             self, 'Set Priority',
             f'New position (1–{total}):',
@@ -743,66 +751,76 @@ class MainWindow(QMainWindow):
     # ── status panel ──────────────────────────────────────────────────────────
 
     def _refresh_status_panel(self):
-        thread = self._miner_thread
-        running = thread is not None and thread.isRunning()
+        try:
+            thread = self._miner_thread
+            running = thread is not None and thread.isRunning()
 
-        if running and thread.current_drop:
-            drop = thread.current_drop
-            username = thread.current_username or 'searching…'
-            self.lbl_watching.setText(f'Watching: {username}')
-            self.lbl_drop.setText(f'{drop.campaign_name}\n{drop.reward_name}')
-            self.progress_bar.setValue(int(drop.progress_pct))
-            self.progress_bar.setFormat(f'{drop.progress_pct:.0f}%')
-            self.lbl_remaining.setText(
-                f'{drop.watched_minutes:.1f} / {drop.required_minutes:.0f} min  '
-                f'({drop.remaining_minutes:.0f} min left)'
-            )
-        elif running:
-            self.lbl_watching.setText('Searching for a stream…')
-            self.lbl_drop.setText('')
-            self.lbl_remaining.setText('')
-        else:
-            self.lbl_watching.setText('Not watching')
-            self.lbl_drop.setText('')
-            self.progress_bar.setValue(0)
-            self.lbl_remaining.setText('')
+            if running and thread.current_drop:
+                drop = thread.current_drop
+                username = thread.current_username or 'searching…'
+                self.lbl_watching.setText(f'Watching: {username}')
+                self.lbl_drop.setText(f'{drop.campaign_name}\n{drop.reward_name}')
+                self.progress_bar.setValue(int(drop.progress_pct))
+                self.progress_bar.setFormat(f'{drop.progress_pct:.0f}%')
+                self.lbl_remaining.setText(
+                    f'{drop.watched_minutes:.1f} / {drop.required_minutes:.0f} min  '
+                    f'({drop.remaining_minutes:.0f} min left)'
+                )
+            elif running:
+                self.lbl_watching.setText('Searching for a stream…')
+                self.lbl_drop.setText('')
+                self.lbl_remaining.setText('')
+            else:
+                self.lbl_watching.setText('Not watching')
+                self.lbl_drop.setText('')
+                self.progress_bar.setValue(0)
+                self.lbl_remaining.setText('')
 
-        # Queue
-        pending = [
-            d for d in self.dm.drops
-            if d.enabled and not d.claimed and d.remaining_minutes > 0
-        ]
-        if pending:
-            lines = '\n'.join(
-                f'{i+1}. {d.reward_name}  ({d.remaining_minutes:.0f} min)'
-                for i, d in enumerate(pending[:8])
-            )
-            extra = f'\n…and {len(pending)-8} more' if len(pending) > 8 else ''
-            self.lbl_queue.setText(lines + extra)
-        else:
-            self.lbl_queue.setText('–  no pending drops')
+            drops = self.dm.snapshot()
+            pending = [
+                d for d in drops
+                if d.enabled and not d.claimed and d.remaining_minutes > 0
+            ]
+            if pending:
+                lines = '\n'.join(
+                    f'{i+1}. {d.reward_name}  ({d.remaining_minutes:.0f} min)'
+                    for i, d in enumerate(pending[:8])
+                )
+                extra = f'\n…and {len(pending)-8} more' if len(pending) > 8 else ''
+                self.lbl_queue.setText(lines + extra)
+            else:
+                self.lbl_queue.setText('–  no pending drops')
 
-        # Refresh progress bars in table without rebuilding everything
-        for row, drop in enumerate(self.dm.drops):
-            bar: QProgressBar = self.table.cellWidget(row, COL_PROGRESS)
-            if bar:
-                bar.setValue(int(drop.progress_pct))
-                bar.setFormat(f'{drop.progress_pct:.0f}%')
-            w_item = self.table.item(row, COL_WATCHED)
-            if w_item:
-                w_item.setText(f'{drop.watched_minutes:.1f} m')
+            row_limit = min(len(drops), self.table.rowCount())
+            for row in range(row_limit):
+                drop = drops[row]
+                bar = self.table.cellWidget(row, COL_PROGRESS)
+                if isinstance(bar, QProgressBar):
+                    bar.setValue(int(drop.progress_pct))
+                    bar.setFormat(f'{drop.progress_pct:.0f}%')
+                w_item = self.table.item(row, COL_WATCHED)
+                if w_item:
+                    w_item.setText(f'{drop.watched_minutes:.1f} m')
+        except Exception as exc:
+            _LOG.exception('_refresh_status_panel error: %s', exc)
 
     # ── logging ───────────────────────────────────────────────────────────────
 
     def _log(self, msg: str):
-        self.log_edit.append(msg)
+        text = str(msg or '')
+        _LOG.info('%s', text)
+        self.log_edit.append(text)
         sb = self.log_edit.verticalScrollBar()
         sb.setValue(sb.maximum())
 
     # ── close ─────────────────────────────────────────────────────────────────
 
     def closeEvent(self, event):
+        _LOG.info('Window close requested')
+        self._ui_timer.stop()
         self._stop_miner()
-        if self._miner_thread:
-            self._miner_thread.wait(3000)
+        if self._miner_thread and self._miner_thread.isRunning():
+            self._miner_thread.wait(5000)
+        if self._refresh_thread and self._refresh_thread.isRunning():
+            self._refresh_thread.wait(5000)
         event.accept()
